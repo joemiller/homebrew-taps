@@ -1,0 +1,52 @@
+name: update formulas
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-formulas
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push formula updates to this repo
+    env:
+      GIT_AUTHOR_NAME: github-actions[bot]
+      GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+      GIT_COMMITTER_NAME: github-actions[bot]
+      GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Update formulas
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/update_formulas.py
+
+      # GitHub disables the schedule after 60 days without repository activity.
+      - name: Keep the schedule active
+        if: ${{ !cancelled() }}
+        run: |
+          last_commit=$(git log -1 --format=%ct)
+          if (( $(date +%s) - last_commit > 45 * 24 * 60 * 60 )); then
+            git commit --allow-empty -m "chore: keep the update schedule active"
+          fi
+
+      # Runs after a failed update too, so that the other formulas are published.
+      - name: Push
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh auth setup-git
+          git push origin HEAD:master
