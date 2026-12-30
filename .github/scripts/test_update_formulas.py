@@ -3,13 +3,18 @@ import io
 import os
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import urllib.request
 from hashlib import sha256
+from http.client import IncompleteRead
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import update_formulas
-from update_formulas import RedirectWithinGitHub, UpdateError, update
+from update_formulas import GitHub, RedirectWithinGitHub, UpdateError, update
 
 RELEASES = "https://github.com/joemiller/tool/releases/download/"
 ARCHIVES = "https://github.com/joemiller/tool/archive/refs/tags/"
@@ -78,12 +83,16 @@ class FakeGitHub:
 
     def __init__(self, tag, files=None, **release):
         self.files = files or {}
-        names = [u.rsplit("/", 1)[1] for u in self.files if u.startswith(RELEASES)]
+        assets = [
+            {"name": url.rsplit("/", 1)[1], "size": len(body), "digest": "sha256:" + digest(body)}
+            for url, body in self.files.items()
+            if url.startswith(RELEASES)
+        ]
         self.release = {
             "tag_name": tag,
             "draft": False,
             "prerelease": False,
-            "assets": [{"name": name} for name in names],
+            "assets": assets,
             **release,
         }
 
@@ -91,11 +100,58 @@ class FakeGitHub:
         assert repo == "tool"
         return self.release
 
-    def sha256(self, url):
-        return digest(self.files[url])
+    def fingerprint(self, url):
+        return len(self.files[url]), digest(self.files[url])
 
     def text(self, url):
         return self.files[url]
+
+
+class SlowServer(BaseHTTPRequestHandler):
+    """Sends the kinds of responses that http.client does not always reject."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.close_connection = True
+        self.send_response(200)
+        if self.path == "/complete":
+            self.reply("Content-Length", "10", b"0123456789")
+        elif self.path == "/short":
+            self.reply("Content-Length", "10", b"01234")
+        elif self.path == "/chunked":
+            self.reply("Transfer-Encoding", "chunked", b"a\r\n0123456789\r\n0\r\n\r\n")
+        elif self.path == "/chunked-short":
+            self.reply("Transfer-Encoding", "chunked", b"a\r\n0123456789\r\n")
+        elif self.path == "/no-length":
+            self.reply("Connection", "close", b"01234")
+        elif self.path == "/large":
+            size = update_formulas.MAX_CHECKSUMS_BYTES + 1
+            self.reply("Content-Length", str(size), b"x" * size)
+        elif self.path == "/slow":
+            self.reply("Content-Length", "100", b"")
+            with contextlib.suppress(OSError):
+                for _ in range(100):
+                    self.wfile.write(b"x")
+                    time.sleep(0.05)
+
+    def reply(self, header, value, body):
+        self.send_header(header, value)
+        self.end_headers()
+        with contextlib.suppress(OSError):
+            self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_server(test):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowServer)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
 
 
 def prebuilt_files(version, checksums=None):
@@ -148,6 +204,22 @@ class UpdateTest(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, "no asset tool_1.2.4_linux"):
             update(prebuilt(), FakeGitHub("v1.2.4", files))
 
+    def test_download_that_differs_from_the_release_api_is_rejected(self):
+        for field, value in (("size", 1), ("digest", "sha256:" + digest("other"))):
+            files = prebuilt_files("1.2.4")
+            del files[f"{RELEASES}v1.2.4/checksums.txt"]
+            github = FakeGitHub("v1.2.4", files)
+            github.release["assets"][0][field] = value
+            with self.subTest(field), self.assertRaisesRegex(UpdateError, field):
+                update(prebuilt(), github)
+
+    def test_asset_without_a_digest_is_accepted(self):
+        github = FakeGitHub("v1.2.4", prebuilt_files("1.2.4"))
+        for asset in github.release["assets"]:
+            asset["digest"] = None
+        text, _ = update(prebuilt(), github)
+        self.assertEqual(text, prebuilt("1.2.4", "new darwin", "new linux"))
+
     def test_malicious_tags_are_rejected(self):
         for tag in (
             'v9.9.9"; system("id"); "',
@@ -187,20 +259,46 @@ class RedirectTest(unittest.TestCase):
                 RedirectWithinGitHub().redirect_request(request, None, 302, "", {}, url)
 
 
+class DownloadTest(unittest.TestCase):
+    def setUp(self):
+        self.server = start_server(self)
+
+    def test_complete_downloads_are_hashed(self):
+        for path in ("/complete", "/chunked"):
+            with self.subTest(path):
+                result = GitHub(None).fingerprint(self.server + path)
+                self.assertEqual(result, (10, digest("0123456789")))
+
+    def test_truncated_downloads_are_rejected(self):
+        for path, error in (
+            ("/short", UpdateError),
+            ("/chunked-short", IncompleteRead),
+            ("/no-length", UpdateError),
+        ):
+            with self.subTest(path), self.assertRaises(error):
+                GitHub(None).fingerprint(self.server + path)
+
+    def test_checksums_file_over_the_limit_is_rejected(self):
+        with self.assertRaisesRegex(UpdateError, "larger than"):
+            GitHub(None).text(self.server + "/large")
+
+
 class MainTest(unittest.TestCase):
-    def test_failure_is_reported_and_other_formulas_are_still_committed(self):
-        class TwoRepos:
+    def test_invalid_release_does_not_block_other_formulas(self):
+        self.check_bad_repo(lambda: FakeGitHub("v1; id").release, "is not vMAJOR")
+
+    def test_slow_download_does_not_block_other_formulas(self):
+        url = start_server(self) + "/slow"
+        with mock.patch.object(update_formulas, "RUN_SECONDS", 1.5):
+            self.check_bad_repo(lambda: GitHub(None).fingerprint(url), "took longer")
+
+    def check_bad_repo(self, bad_release, message):
+        class TwoRepos(FakeGitHub):
             def __init__(self, token):
-                self.good = FakeGitHub("v1.2.4", prebuilt_files("1.2.4"))
+                super().__init__("v1.2.4", prebuilt_files("1.2.4"))
 
             def latest_release(self, repo):
-                return FakeGitHub("v1; id").release if repo == "bad" else self.good.release
-
-            def sha256(self, url):
-                return self.good.sha256(url)
-
-            def text(self, url):
-                return self.good.text(url)
+                return bad_release() if repo == "bad" else self.release
 
         with tempfile.TemporaryDirectory() as tap, contextlib.chdir(tap):
             bad = prebuilt().replace("joemiller/tool/", "joemiller/bad/")
@@ -219,13 +317,14 @@ class MainTest(unittest.TestCase):
             subprocess.run(["git", "add", "."], check=True)
             subprocess.run(["git", "commit", "--quiet", "-m", "start"], check=True)
 
-            original, update_formulas.GitHub = update_formulas.GitHub, TwoRepos
-            self.addCleanup(setattr, update_formulas, "GitHub", original)
             output = io.StringIO()
-            with contextlib.redirect_stdout(output):
+            with (
+                mock.patch.object(update_formulas, "GitHub", TwoRepos),
+                contextlib.redirect_stdout(output),
+            ):
                 self.assertEqual(update_formulas.main(), 1)
 
-            self.assertIn("::error file=Formula/a-bad.rb::", output.getvalue())
+            self.assertRegex(output.getvalue(), f"::error file=Formula/a-bad.rb::.*{message}")
             self.assertEqual(Path("Formula/a-bad.rb").read_text(), bad)
             log = subprocess.check_output(["git", "log", "--format=%s"], text=True)
             self.assertEqual(

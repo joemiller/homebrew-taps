@@ -9,10 +9,13 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -25,6 +28,9 @@ DOWNLOAD_HOSTS = {
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 }
+MAX_CHECKSUMS_BYTES = 1024 * 1024
+# The job stops after 15 minutes. The rest is for the checkout and the push.
+RUN_SECONDS = 10 * 60
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
 VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
@@ -75,13 +81,36 @@ class GitHub:
                 return None
             raise
 
-    def sha256(self, url):
-        with self.web.open(url, timeout=60) as response:
-            return hashlib.file_digest(response, "sha256").hexdigest()
+    def fingerprint(self, url):
+        """Return the size and the sha256 of a download."""
+        size, sha256 = 0, hashlib.sha256()
+        for chunk in self.read(url):
+            size += len(chunk)
+            sha256.update(chunk)
+        return size, sha256.hexdigest()
 
     def text(self, url):
+        body = b""
+        for chunk in self.read(url):
+            body += chunk
+            if len(body) > MAX_CHECKSUMS_BYTES:
+                raise UpdateError(f"{url} is larger than {MAX_CHECKSUMS_BYTES} bytes")
+        return body.decode()
+
+    def read(self, url):
+        """Yield the body in chunks. Fail if the server did not send all of it."""
         with self.web.open(url, timeout=60) as response:
-            return response.read(1024 * 1024).decode()
+            # http.client reports a connection that closes early only for chunked
+            # responses. For the others, compare the size with Content-Length.
+            expected = response.headers["Content-Length"]
+            if expected is None and not response.chunked:
+                raise UpdateError(f"cannot verify the size of {url}")
+            size = 0
+            while chunk := response.read(64 * 1024):
+                size += len(chunk)
+                yield chunk
+        if expected is not None and size != int(expected):
+            raise UpdateError(f"{url} stopped after {size} of {expected} bytes")
 
 
 class RefuseRedirect(urllib.request.HTTPRedirectHandler):
@@ -101,18 +130,37 @@ class RedirectWithinGitHub(urllib.request.HTTPRedirectHandler):
 def main():
     github = GitHub(os.environ.get("GITHUB_TOKEN"))
     failed = False
-    for path in sorted(Path("Formula").glob("*.rb")):
+    paths = sorted(Path("Formula").glob("*.rb"))
+    deadline = time.monotonic() + RUN_SECONDS
+    for i, path in enumerate(paths):
+        # Each formula gets an equal share of the time that is left.
+        share = (deadline - time.monotonic()) / (len(paths) - i)
         try:
-            update_file(path, github)
+            update_file(path, github, share)
         except Exception as error:  # one bad release must not block the others
             failed = True
             print(f"::error file={path}::{path.stem}: {error!r}")
     return 1 if failed else 0
 
 
-def update_file(path, github):
+@contextmanager
+def time_limit(seconds):
+    # A socket timeout restarts with each read, so it does not stop a slow download.
+    def expire(signum, frame):
+        raise UpdateError(f"took longer than {seconds:.1f} seconds")
+
+    signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))  # 0 means no limit
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def update_file(path, github, seconds):
     old_text = path.read_text(encoding="utf-8")
-    new_text, message = update(old_text, github)
+    with time_limit(seconds):
+        new_text, message = update(old_text, github)
     print(f"{path.stem}: {message}")
     if new_text == old_text:
         return
@@ -139,7 +187,7 @@ def update(text, github):
     if version_key(latest) <= version_key(current):
         return text, f"unchanged at {current}, latest release is {latest}"
 
-    assets = {asset["name"] for asset in release["assets"]}
+    assets = {asset["name"]: asset for asset in release["assets"]}
     checksums = release_checksums(repo, latest, assets, github)
     for i in version_lines:
         lines[i] = lines[i].replace(current, latest)
@@ -226,13 +274,18 @@ def resolve(source, version, assets, checksums, github):
     if source.asset is None:
         # GitHub generates source archives, so a checksums file does not list them.
         url = source.url.replace(f"v{source.version}.tar.gz", f"v{version}.tar.gz")
-        return url, github.sha256(url)
+        return url, github.fingerprint(url)[1]
 
     asset = source.asset.replace(source.version, version)
     if asset not in assets:
         raise UpdateError(f"release v{version} has no asset {asset}")
     url = f"{OWNER_URL}{source.repo}/releases/download/v{version}/{asset}"
-    sha256 = github.sha256(url)
+    size, sha256 = github.fingerprint(url)
+    if size != assets[asset]["size"]:
+        raise UpdateError(f"{asset} does not have the size that the release lists")
+    # The API has no digest for older assets.
+    if assets[asset].get("digest") not in (None, "sha256:" + sha256):
+        raise UpdateError(f"{asset} does not match the release digest")
     if checksums is not None and checksums.get(asset) != sha256:
         raise UpdateError(f"{asset} does not match the release checksums file")
     return url, sha256
