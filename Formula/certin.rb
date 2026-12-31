@@ -4,20 +4,20 @@
 class Certin < Formula
   desc "Certin is a Go library and CLI for quickly creating keys and certificates for use as test fixtures."
   homepage "https://github.com/joemiller/certin"
-  version "0.3.6"
+  version "0.3.7"
 
   on_macos do
     if Hardware::CPU.intel?
-      url "https://github.com/joemiller/certin/releases/download/v0.3.6/certin_darwin_amd64.tar.gz"
-      sha256 "d55a302798ab01b37d7412bd83b7a9c18c13ea934bc478d4098511904371dd35"
+      url "https://github.com/joemiller/certin/releases/download/v0.3.7/certin_darwin_amd64.tar.gz"
+      sha256 "705a65655feefbbb5a7c0c269bb970294e5b9732e24b165b423387e122831fb0"
 
       def install
         bin.install "certin"
       end
     end
     if Hardware::CPU.arm?
-      url "https://github.com/joemiller/certin/releases/download/v0.3.6/certin_darwin_arm64.tar.gz"
-      sha256 "232c306d5042a9ed31ff17492b131e21d36440b8b24833fb1d6a3cbf4ab966db"
+      url "https://github.com/joemiller/certin/releases/download/v0.3.7/certin_darwin_arm64.tar.gz"
+      sha256 "7cba48d097c91dfe9f99e2bc26665b0955b21cbd8c37c65c641a32679060d152"
 
       def install
         bin.install "certin"
@@ -28,8 +28,8 @@ class Certin < Formula
   on_linux do
     if Hardware::CPU.intel?
       if Hardware::CPU.is_64_bit?
-        url "https://github.com/joemiller/certin/releases/download/v0.3.6/certin_linux_amd64.tar.gz"
-        sha256 "4c342a8d3cfecfea53e51b21528a879c79ebfc0d02aadd29321fd61bfe4bcddc"
+        url "https://github.com/joemiller/certin/releases/download/v0.3.7/certin_linux_amd64.tar.gz"
+        sha256 "7229ab4701081e7082f2f96c0a3d3587cb0fb97292a114f75842cad7b09d3530"
 
         def install
           bin.install "certin"
@@ -38,8 +38,8 @@ class Certin < Formula
     end
     if Hardware::CPU.arm?
       if Hardware::CPU.is_64_bit?
-        url "https://github.com/joemiller/certin/releases/download/v0.3.6/certin_linux_arm64.tar.gz"
-        sha256 "8ce014fdd9a791e1928275e5e41ec713dd3985bc4f5c202cd09ab2f5b214d029"
+        url "https://github.com/joemiller/certin/releases/download/v0.3.7/certin_linux_arm64.tar.gz"
+        sha256 "e132cbe39cfad69667a86d328c0a5f56c825c9f04d871849d304c39c69812410"
 
         def install
           bin.install "certin"
